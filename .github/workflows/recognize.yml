@@ -1,8 +1,9 @@
 name: Recognize music
 
-# Временный служебный workflow: спрашивает AudD, что за музыка в шортсе.
-# Нужен потому, что с домашней сети AudD отказывает по региону, а YouTube
-# недоступен напрямую. Раннер GitHub находится вне блокировки.
+# Временный служебный workflow: скачивает звук шортса на раннере GitHub и
+# определяет трек через Shazam (shazamio — без ключей и регистрации).
+# Нужен потому, что с домашней сети YouTube недоступен, а AudD не может
+# разобрать ссылку на YouTube.
 
 on:
   workflow_dispatch:
@@ -17,44 +18,60 @@ concurrency:
 jobs:
   recognize:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Ask AudD about the short
+      - name: Tools
         run: |
-          set -x
-          curl -s --max-time 120 \
-            --data-urlencode "url=https://www.youtube.com/shorts/Z2EuuCrfEvE" \
-            --data "api_token=test" \
-            --data "return=apple_music,spotify,deezer" \
-            https://api.audd.io/ -o /tmp/audd.json || true
-          echo "--- ответ AudD ---"
-          cat /tmp/audd.json || echo "нет файла"
-          echo
-          echo "--- расшифровка ---"
-          python3 - <<'PY'
-          import json
-          try:
-              d = json.load(open("/tmp/audd.json"))
-          except Exception as e:
-              print("не удалось прочитать json:", e); raise SystemExit
-          if d.get("status") == "success" and d.get("result"):
-              r = d["result"]
-              print("ИСПОЛНИТЕЛЬ:", r.get("artist"))
-              print("ТРЕК       :", r.get("title"))
-              print("АЛЬБОМ     :", r.get("album"))
-              print("ССЫЛКА     :", r.get("song_link"))
-              for k in ("spotify", "apple_music", "deezer"):
-                  if r.get(k):
-                      print(k, "->", r[k].get("url") or r[k].get("external_urls"))
-          else:
-              print("не распознано:", json.dumps(d, ensure_ascii=False)[:500])
-          PY
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet yt-dlp shazamio
+          yt-dlp --version
+          ffmpeg -version | head -n1
 
-      - name: Ask AudD with the watch URL
+      - name: Download audio
         run: |
-          curl -s --max-time 120 \
-            --data-urlencode "url=https://www.youtube.com/watch?v=Z2EuuCrfEvE" \
-            --data "api_token=test" \
-            https://api.audd.io/ -o /tmp/audd2.json || true
-          echo "--- второй вариант ---"
-          cat /tmp/audd2.json || echo "нет файла"
+          URL="https://www.youtube.com/shorts/Z2EuuCrfEvE"
+          ok=""
+          for client in default android ios web_safari tv; do
+            echo "=== пробую player_client=$client ==="
+            rm -f /tmp/short.*
+            yt-dlp -x --audio-format mp3 --audio-quality 5 \
+              --no-playlist --retries 2 \
+              --extractor-args "youtube:player_client=$client" \
+              -o "/tmp/short.%(ext)s" "$URL" 2>&1 | tail -n 8 || true
+            if ls /tmp/short.* >/dev/null 2>&1; then ok="yes"; echo "скачано с $client"; break; fi
+          done
+          ls -l /tmp/short.* 2>/dev/null || echo "аудио не скачалось"
+          test -n "$ok"
+
+      - name: Identify with Shazam
+        run: |
+          python3 - <<'PY'
+          import asyncio, glob, json
+          from shazamio import Shazam
+
+          files = glob.glob("/tmp/short.*")
+          print("файлы:", files)
+          if not files:
+              print("нет аудио для распознавания"); raise SystemExit(1)
+
+          async def main(path):
+              shazam = Shazam()
+              out = await shazam.recognize(path)
+              track = out.get("track")
+              if not track:
+                  print("Shazam не узнал трек. Сырой ответ:")
+                  print(json.dumps(out, ensure_ascii=False)[:800])
+                  return
+              print("ИТОГ:")
+              print("  исполнитель:", track.get("subtitle"))
+              print("  трек       :", track.get("title"))
+              print("  ссылка     :", track.get("url"))
+              for s in track.get("sections") or []:
+                  for m in s.get("metadata") or []:
+                      print("  ", m.get("title"), ":", m.get("text"))
+                  for a in s.get("actions") or []:
+                      if a.get("uri"):
+                          print("  ", a.get("type"), "->", a.get("uri"))
+
+          asyncio.run(main(files[0]))
+          PY
