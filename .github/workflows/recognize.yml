@@ -1,0 +1,60 @@
+name: Recognize music
+
+# Временный служебный workflow: спрашивает AudD, что за музыка в шортсе.
+# Нужен потому, что с домашней сети AudD отказывает по региону, а YouTube
+# недоступен напрямую. Раннер GitHub находится вне блокировки.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recognize-music
+  cancel-in-progress: true
+
+jobs:
+  recognize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ask AudD about the short
+        run: |
+          set -x
+          curl -s --max-time 120 \
+            --data-urlencode "url=https://www.youtube.com/shorts/Z2EuuCrfEvE" \
+            --data "api_token=test" \
+            --data "return=apple_music,spotify,deezer" \
+            https://api.audd.io/ -o /tmp/audd.json || true
+          echo "--- ответ AudD ---"
+          cat /tmp/audd.json || echo "нет файла"
+          echo
+          echo "--- расшифровка ---"
+          python3 - <<'PY'
+          import json
+          try:
+              d = json.load(open("/tmp/audd.json"))
+          except Exception as e:
+              print("не удалось прочитать json:", e); raise SystemExit
+          if d.get("status") == "success" and d.get("result"):
+              r = d["result"]
+              print("ИСПОЛНИТЕЛЬ:", r.get("artist"))
+              print("ТРЕК       :", r.get("title"))
+              print("АЛЬБОМ     :", r.get("album"))
+              print("ССЫЛКА     :", r.get("song_link"))
+              for k in ("spotify", "apple_music", "deezer"):
+                  if r.get(k):
+                      print(k, "->", r[k].get("url") or r[k].get("external_urls"))
+          else:
+              print("не распознано:", json.dumps(d, ensure_ascii=False)[:500])
+          PY
+
+      - name: Ask AudD with the watch URL
+        run: |
+          curl -s --max-time 120 \
+            --data-urlencode "url=https://www.youtube.com/watch?v=Z2EuuCrfEvE" \
+            --data "api_token=test" \
+            https://api.audd.io/ -o /tmp/audd2.json || true
+          echo "--- второй вариант ---"
+          cat /tmp/audd2.json || echo "нет файла"
