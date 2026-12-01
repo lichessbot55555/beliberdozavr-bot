@@ -1,0 +1,58 @@
+name: Keepalive
+
+# Страховка для бота: раз в 20 минут проверяет, идёт ли прогон Lichess Bot Runner,
+# и если нет — запускает его. Нужна потому, что крон самого бота иногда просто
+# не срабатывает (так бот простоял с 02:16 до 07:41 1 декабря).
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Start the bot if nothing is running
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${REPO}/actions/workflows/run.yml/runs?per_page=10"
+          json=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" "$api")
+
+          active=$(printf '%s' "$json" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          runs = d.get('workflow_runs') or []
+          print(sum(1 for r in runs if r.get('status') in ('in_progress', 'queued', 'pending', 'waiting', 'requested')))
+          ")
+          echo "активных прогонов бота: ${active}"
+
+          if [ "${active}" -gt 0 ]; then
+            echo "бот уже работает — ничего не делаю"
+            exit 0
+          fi
+
+          echo "бот не работает — запускаю"
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/run.yml/dispatches" \
+            -d '{"ref":"main"}')
+          echo "dispatch HTTP ${code}"
+          if [ "${code}" != "204" ]; then
+            echo "::error::Не удалось запустить бота (HTTP ${code})"
+            exit 1
+          fi
+          echo "бот запущен"
